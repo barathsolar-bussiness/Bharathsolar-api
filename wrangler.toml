@@ -1,0 +1,9 @@
+# Cloudflare Pages & D1 Configuration for Bharath Solar
+name = "bharath-solar"
+pages_build_output_dir = "public"
+compatibility_date = "2026-12-20"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "bharath-solar-db"
+database_id = "1dd4ba9a-480d-429d-8180-3d7bad2be40f"
