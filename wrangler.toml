@@ -1,7 +1,11 @@
-# Cloudflare Pages & D1 Configuration for Bharath Solar
+# Cloudflare Workers + Static Assets & D1 Configuration for Bharath Solar
 name = "bharath-solar"
-pages_build_output_dir = "public"
+main = "src/worker.js"
 compatibility_date = "2026-12-20"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
 
 [[d1_databases]]
 binding = "DB"
