@@ -1,6 +1,6 @@
 /**
- * Bharath Solar - Booking API Endpoint (v2)
- * Platform: Cloudflare Pages Functions + Cloudflare D1
+ * Bharath Solar - Cloudflare Worker Entrypoint (v3)
+ * Handles POST /api/book with D1 Database & serves static frontend from /public
  * Security: Parameterized SQL, XSS sanitization, CSRF Origin check, Strict Validation
  */
 
@@ -23,11 +23,12 @@ function sanitizeInput(value, maxLength) {
     .slice(0, maxLength);
 }
 
-export async function onRequestPost(context) {
+/**
+ * Handles booking form submissions and stores them in Cloudflare D1.
+ */
+async function handleBookingPost(request, env) {
   try {
-    const { request, env } = context;
-
-    // Basic CSRF protection: verify request Origin matches Host when present
+    // CSRF protection: verify request Origin matches Host when present
     const origin = request.headers.get("Origin");
     const host = request.headers.get("Host");
     if (origin && host) {
@@ -47,7 +48,7 @@ export async function onRequestPost(context) {
       }
     }
 
-    // Parse JSON body safely
+    // Parse JSON payload safely
     let data;
     try {
       data = await request.json();
@@ -93,7 +94,7 @@ export async function onRequestPost(context) {
       );
     }
 
-    // Parameterized query prevents SQL Injection
+    // Parameterized SQL query prevents SQL Injection
     await env.DB.prepare(
       "INSERT INTO bookings (name, phone, address, capacity) VALUES (?, ?, ?, ?)"
     )
@@ -117,3 +118,17 @@ export async function onRequestPost(context) {
     );
   }
 }
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    // Route API booking requests
+    if (url.pathname === "/api/book" && request.method === "POST") {
+      return handleBookingPost(request, env);
+    }
+
+    // Serve static frontend files from ./public
+    return env.ASSETS.fetch(request);
+  }
+};
