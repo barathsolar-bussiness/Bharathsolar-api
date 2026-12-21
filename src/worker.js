@@ -1,8 +1,15 @@
 /**
- * Bharath Solar - Standalone Backend API Server (v6)
- * Platform: Cloudflare Workers + Cloudflare D1 + Telegram Bot API + Firebase FCM HTTP v1
+ * Bharath Solar - Standalone Backend API Server (v7)
+ * Platform: Cloudflare Workers + Cloudflare D1 + Firebase FCM HTTP v1
+ * Changelog (v7):
+ *   - Removed all Telegram Bot API logic and environment variable dependencies.
+ *   - Retained Firebase FCM HTTP v1 push alerts exclusively for Bharath Solar Admin App.
+ *   - Hardened JSON body parsing (UTF-8 byte limit even without Content-Length).
+ *   - Refined stale FCM token cleanup to avoid deleting valid devices on unrelated 400 errors.
+ *   - Added explicit 405 Method Not Allowed handling on /api/admin/bookings.
+ *   - Preserved strict token validation (no whitespace or angle brackets) for device registration.
  * Features:
- *   - Public Booking API (POST /api/book) with Dual Alerts (Telegram + Android Push)
+ *   - Public Booking API (POST /api/book) with D1 storage + Admin App Push Notification
  *   - Protected Admin APIs (GET, PATCH, DELETE /api/admin/bookings)
  *   - Protected Device Registration (POST /api/admin/register-device)
  * Security:
@@ -87,6 +94,38 @@ function sanitizeInput(value, maxLength) {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxLength);
+}
+
+async function parseJsonBody(request, maxBytes = 5000) {
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader && Number(contentLengthHeader) > maxBytes) {
+    return { data: null, error: "డేటా పరిమాణం చాలా ఎక్కువగా ఉంది.", status: 413 };
+  }
+
+  let raw;
+  try {
+    raw = await request.text();
+  } catch {
+    return { data: null, error: "చెల్లని డేటా ఫార్మాట్.", status: 400 };
+  }
+
+  if (new TextEncoder().encode(raw).byteLength > maxBytes) {
+    return { data: null, error: "డేటా పరిమాణం చాలా ఎక్కువగా ఉంది.", status: 413 };
+  }
+
+  if (!raw.trim()) {
+    return { data: null, error: "చెల్లని డేటా ఫార్మాట్.", status: 400 };
+  }
+
+  try {
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return { data: null, error: "చెల్లని డేటా ఫార్మాట్.", status: 400 };
+    }
+    return { data, error: null, status: 200 };
+  } catch {
+    return { data: null, error: "చెల్లని డేటా ఫార్మాట్.", status: 400 };
+  }
 }
 
 /* ================= FIREBASE FCM HTTP v1 HELPERS ================= */
@@ -205,11 +244,30 @@ async function sendFcmAlerts(env, booking) {
           })
         });
 
-        // Remove expired or uninstalled device tokens automatically
-        if (res.status === 404 || res.status === 400) {
+        // Remove expired, unregistered, or malformed device tokens automatically
+        if (res.status === 404) {
           await env.DB.prepare("DELETE FROM admin_devices WHERE token = ?")
             .bind(row.token)
             .run();
+        } else if (res.status === 400) {
+          try {
+            const errBody = await res.json();
+            const errStatus = errBody?.error?.status || "";
+            const errMsg = (errBody?.error?.message || "").toLowerCase();
+            const fcmCode = Array.isArray(errBody?.error?.details)
+              ? errBody.error.details.find((d) => d?.errorCode)?.errorCode || ""
+              : "";
+            if (
+              fcmCode === "UNREGISTERED" ||
+              (errStatus === "INVALID_ARGUMENT" && errMsg.includes("registration token"))
+            ) {
+              await env.DB.prepare("DELETE FROM admin_devices WHERE token = ?")
+                .bind(row.token)
+                .run();
+            }
+          } catch {
+            // Skip token deletion if error payload cannot be parsed
+          }
         }
       })
     );
@@ -218,54 +276,19 @@ async function sendFcmAlerts(env, booking) {
   }
 }
 
-/* ================= TELEGRAM ALERT HELPER ================= */
-
-async function sendTelegramAlert(env, booking) {
-  const botToken = (env.TELEGRAM_BOT_TOKEN || "").trim();
-  const chatId = (env.TELEGRAM_CHAT_ID || "").trim();
-  if (!botToken || !chatId) return;
-
-  const message =
-    `☀️ కొత్త సోలార్ బుకింగ్! (Bharath Solar)\n\n` +
-    `👤 పేరు: ${booking.name}\n` +
-    `📞 ఫోన్: ${booking.phone}\n` +
-    `⚡ సామర్థ్యం: ${booking.capacity}\n` +
-    `📍 అడ్రస్: ${booking.address}\n\n` +
-    `📲 కాల్ చేయడానికి: tel:${booking.phone.replace(/\s+/g, "")}`;
-
-  try {
-    await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text: message })
-    });
-  } catch {
-    // Do not block booking response if Telegram is unreachable
-  }
-}
-
 /* ================= ROUTE HANDLERS ================= */
 
 async function handleBookingPost(request, env, ctx, corsHeaders) {
   try {
-    const contentLength = Number(request.headers.get("Content-Length") || 0);
-    if (contentLength > 5000) {
+    const parsed = await parseJsonBody(request, 5000);
+    if (parsed.error) {
       return new Response(
-        JSON.stringify({ success: false, message: "డేటా పరిమాణం చాలా ఎక్కువగా ఉంది." }),
-        { status: 413, headers: corsHeaders }
+        JSON.stringify({ success: false, message: parsed.error }),
+        { status: parsed.status, headers: corsHeaders }
       );
     }
 
-    let data;
-    try {
-      data = await request.json();
-    } catch {
-      return new Response(
-        JSON.stringify({ success: false, message: "చెల్లని డేటా ఫార్మాట్." }),
-        { status: 400, headers: corsHeaders }
-      );
-    }
-
+    const data = parsed.data;
     const name = sanitizeInput(data.name, 100);
     const rawPhone = sanitizeInput(data.phone, 20);
     const digitsOnlyPhone = rawPhone.replace(/\D/g, "");
@@ -308,13 +331,8 @@ async function handleBookingPost(request, env, ctx, corsHeaders) {
 
     const bookingObj = { name, phone: rawPhone, address, capacity };
 
-    // Trigger both Telegram and Android App Push Notification concurrently
-    ctx.waitUntil(
-      Promise.allSettled([
-        sendTelegramAlert(env, bookingObj),
-        sendFcmAlerts(env, bookingObj)
-      ])
-    );
+    // Send instant push notification exclusively to registered Android Admin App devices
+    ctx.waitUntil(sendFcmAlerts(env, bookingObj));
 
     return new Response(
       JSON.stringify({
@@ -336,9 +354,16 @@ async function handleBookingPost(request, env, ctx, corsHeaders) {
 
 async function handleRegisterDevice(request, env, corsHeaders) {
   try {
-    const data = await request.json();
-    const token = sanitizeInput(data.token, 500);
-    if (!token || token.length < 20) {
+    const parsed = await parseJsonBody(request, 2000);
+    if (parsed.error) {
+      return new Response(
+        JSON.stringify({ success: false, message: parsed.error }),
+        { status: parsed.status, headers: corsHeaders }
+      );
+    }
+
+    const token = typeof parsed.data.token === "string" ? parsed.data.token.trim() : "";
+    if (!token || token.length < 20 || token.length > 500 || /[\s<>]/.test(token)) {
       return new Response(
         JSON.stringify({ success: false, message: "Invalid device token." }),
         { status: 400, headers: corsHeaders }
@@ -383,9 +408,16 @@ async function handleAdminGetBookings(env, corsHeaders) {
 
 async function handleAdminUpdateStatus(request, env, corsHeaders) {
   try {
-    const data = await request.json();
-    const id = Number(data.id);
-    const status = sanitizeInput(data.status, 20);
+    const parsed = await parseJsonBody(request, 1000);
+    if (parsed.error) {
+      return new Response(
+        JSON.stringify({ success: false, message: parsed.error }),
+        { status: parsed.status, headers: corsHeaders }
+      );
+    }
+
+    const id = Number(parsed.data.id);
+    const status = sanitizeInput(parsed.data.status, 20);
     const allowedStatuses = ["Pending", "Called", "Completed"];
 
     if (!Number.isInteger(id) || id <= 0 || !allowedStatuses.includes(status)) {
@@ -413,8 +445,15 @@ async function handleAdminUpdateStatus(request, env, corsHeaders) {
 
 async function handleAdminDeleteBooking(request, env, corsHeaders) {
   try {
-    const data = await request.json();
-    const id = Number(data.id);
+    const parsed = await parseJsonBody(request, 1000);
+    if (parsed.error) {
+      return new Response(
+        JSON.stringify({ success: false, message: parsed.error }),
+        { status: parsed.status, headers: corsHeaders }
+      );
+    }
+
+    const id = Number(parsed.data.id);
 
     if (!Number.isInteger(id) || id <= 0) {
       return new Response(
@@ -455,7 +494,7 @@ export default {
 
     if (url.pathname === "/" && request.method === "GET") {
       return new Response(
-        JSON.stringify({ status: "online", service: "Bharath Solar API v6" }),
+        JSON.stringify({ status: "online", service: "Bharath Solar API v7" }),
         { status: 200, headers: corsHeaders }
       );
     }
@@ -485,6 +524,10 @@ export default {
       if (request.method === "GET") return handleAdminGetBookings(env, corsHeaders);
       if (request.method === "PATCH") return handleAdminUpdateStatus(request, env, corsHeaders);
       if (request.method === "DELETE") return handleAdminDeleteBooking(request, env, corsHeaders);
+      return new Response(
+        JSON.stringify({ success: false, message: "Method not allowed." }),
+        { status: 405, headers: corsHeaders }
+      );
     }
 
     return new Response(
