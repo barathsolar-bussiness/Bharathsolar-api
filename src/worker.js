@@ -1,22 +1,13 @@
 /**
- * Bharath Solar - Standalone Backend API Server (v7)
+ * Bharath Solar - Standalone Backend API Server (v8)
  * Platform: Cloudflare Workers + Cloudflare D1 + Firebase FCM HTTP v1
- * Changelog (v7):
- *   - Removed all Telegram Bot API logic and environment variable dependencies.
- *   - Retained Firebase FCM HTTP v1 push alerts exclusively for Bharath Solar Admin App.
- *   - Hardened JSON body parsing (UTF-8 byte limit even without Content-Length).
- *   - Refined stale FCM token cleanup to avoid deleting valid devices on unrelated 400 errors.
- *   - Added explicit 405 Method Not Allowed handling on /api/admin/bookings.
- *   - Preserved strict token validation (no whitespace or angle brackets) for device registration.
- * Features:
- *   - Public Booking API (POST /api/book) with D1 storage + Admin App Push Notification
- *   - Protected Admin APIs (GET, PATCH, DELETE /api/admin/bookings)
- *   - Protected Device Registration (POST /api/admin/register-device)
- * Security:
- *   - Strict CORS Origin Allowlist
- *   - Timing-Safe Bearer Token Auth
- *   - Parameterized SQL (SQLi proof) & XSS Input Sanitization
- *   - Zero-Dependency Web Crypto RS256 JWT Signing for Firebase FCM v1
+ * Changelog (v8):
+ *   - Added secure Bulk Delete modes on DELETE /api/admin/bookings:
+ *       * Single: { id: 12 }
+ *       * Clear Completed: { action: "clear_completed" }
+ *       * Delete Selected: { action: "delete_selected", ids: [1, 2, 3] }
+ *       * Delete All: { action: "delete_all" }
+ *   - Maintained all security rules: Timing-safe auth, parameterized SQL, strict CORS, FCM v1 only.
  */
 
 function getCorsHeaders(request, env) {
@@ -175,29 +166,7 @@ async function getFirebaseAccessToken(env) {
     })
   );
 
-  const signingInput = `${header}.${claimSet}`;
-  const keyBuffer = pemToArrayBuffer(privateKeyPem);
-
-  const cryptoKey = await crypto.subtle.importKey(
-    "pkcs8",
-    keyBuffer,
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-
-  const signature = await crypto.subtle.sign(
-    "RSASSA-PKCS1-v1_5",
-    cryptoKey,
-    new TextEncoder().encode(signingInput)
-  );
-
-  const jwt = `${signingInput}.${base64UrlEncode(signature)}`;
-
-  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=${jwt}`
+  const signingInput = `${header}.${claimSet}`; const keyBuffer = pemToArrayBuffer(privateKeyPem);  const cryptoKey = await crypto.subtle.importKey( "pkcs8", keyBuffer, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"] );  const signature = await crypto.subtle.sign( "RSASSA-PKCS1-v1_5", cryptoKey, new TextEncoder().encode(signingInput) );  const jwt = `${signingInput}.${base64UrlEncode(signature)}`;  const tokenRes = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=${jwt}`
   });
 
   if (!tokenRes.ok) return null;
@@ -216,22 +185,14 @@ async function sendFcmAlerts(env, booking) {
     const accessToken = await getFirebaseAccessToken(env);
     if (!accessToken) return;
 
-    const fcmUrl = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
-
-    await Promise.allSettled(
-      results.map(async (row) => {
-        const res = await fetch(fcmUrl, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
+    const fcmUrl = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;  await Promise.allSettled( results.map(async (row) => { const res = await fetch(fcmUrl, { method: "POST", headers: { Authorization: `Bearer ${accessToken}`,
             "Content-Type": "application/json"
           },
           body: JSON.stringify({
             message: {
               token: row.token,
               notification: {
-                title: `☀️ కొత్త సోలార్ బుకింగ్: ${booking.capacity}`,
-                body: `${booking.name} (${booking.phone}) - ${booking.address}`
+                title: `☀️ కొత్త సోలార్ బుకింగ్: ${booking.capacity}`, body: `${booking.name} (${booking.phone}) -${booking.address}`
               },
               android: {
                 priority: "high",
@@ -244,7 +205,6 @@ async function sendFcmAlerts(env, booking) {
           })
         });
 
-        // Remove expired, unregistered, or malformed device tokens automatically
         if (res.status === 404) {
           await env.DB.prepare("DELETE FROM admin_devices WHERE token = ?")
             .bind(row.token)
@@ -330,8 +290,6 @@ async function handleBookingPost(request, env, ctx, corsHeaders) {
       .run();
 
     const bookingObj = { name, phone: rawPhone, address, capacity };
-
-    // Send instant push notification exclusively to registered Android Admin App devices
     ctx.waitUntil(sendFcmAlerts(env, bookingObj));
 
     return new Response(
@@ -445,7 +403,7 @@ async function handleAdminUpdateStatus(request, env, corsHeaders) {
 
 async function handleAdminDeleteBooking(request, env, corsHeaders) {
   try {
-    const parsed = await parseJsonBody(request, 1000);
+    const parsed = await parseJsonBody(request, 4000);
     if (parsed.error) {
       return new Response(
         JSON.stringify({ success: false, message: parsed.error }),
@@ -453,8 +411,49 @@ async function handleAdminDeleteBooking(request, env, corsHeaders) {
       );
     }
 
-    const id = Number(parsed.data.id);
+    const action = sanitizeInput(parsed.data.action || "", 30);
 
+    // 1. Clear Completed Orders Only
+    if (action === "clear_completed") {
+      await env.DB.prepare("DELETE FROM bookings WHERE status = 'Completed'").run();
+      return new Response(
+        JSON.stringify({ success: true, message: "పూర్తయిన ఆర్డర్లు డిలీట్ అయ్యాయి." }),
+        { status: 200, headers: corsHeaders }
+      );
+    }
+
+    // 2. Delete All Orders
+    if (action === "delete_all") {
+      await env.DB.prepare("DELETE FROM bookings").run();
+      return new Response(
+        JSON.stringify({ success: true, message: "అన్ని ఆర్డర్లు డిలీట్ అయ్యాయి." }),
+        { status: 200, headers: corsHeaders }
+      );
+    }
+
+    // 3. Delete Selected IDs (parameterized safely)
+    if (action === "delete_selected") {
+      const rawIds = Array.isArray(parsed.data.ids) ? parsed.data.ids : [];
+      const validIds = rawIds
+        .map((v) => Number(v))
+        .filter((n) => Number.isInteger(n) && n > 0)
+        .slice(0, 200);
+
+      if (validIds.length === 0) {
+        return new Response(
+          JSON.stringify({ success: false, message: "కనీసం ఒక ఆర్డర్ ఎంచుకోండి." }),
+          { status: 400, headers: corsHeaders }
+        );
+      }
+
+      const placeholders = validIds.map(() => "?").join(",");
+      await env.DB.prepare(`DELETE FROM bookings WHERE id IN (${placeholders})`) .bind(...validIds) .run();  return new Response( JSON.stringify({ success: true, message: `${validIds.length} ఆర్డర్లు డిలీట్ అయ్యాయి.` }),
+        { status: 200, headers: corsHeaders }
+      );
+    }
+
+    // 4. Single Order Delete (Default)
+    const id = Number(parsed.data.id);
     if (!Number.isInteger(id) || id <= 0) {
       return new Response(
         JSON.stringify({ success: false, message: "చెల్లని బుకింగ్ ID." }),
@@ -494,7 +493,7 @@ export default {
 
     if (url.pathname === "/" && request.method === "GET") {
       return new Response(
-        JSON.stringify({ status: "online", service: "Bharath Solar API v7" }),
+        JSON.stringify({ status: "online", service: "Bharath Solar API v8" }),
         { status: 200, headers: corsHeaders }
       );
     }
@@ -503,7 +502,6 @@ export default {
       return handleBookingPost(request, env, ctx, corsHeaders);
     }
 
-    // Protected Admin Endpoints
     if (url.pathname === "/api/admin/register-device" && request.method === "POST") {
       if (!isAdminAuthorized(request, env)) {
         return new Response(
