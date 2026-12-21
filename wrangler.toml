@@ -1,11 +1,13 @@
-# Cloudflare Workers + Static Assets & D1 Configuration for Bharath Solar
-name = "bharath-solar"
+# Bharath Solar - Standalone Backend API Configuration (v4)
+name = "bharath-solar-api"
 main = "src/worker.js"
-compatibility_date = "2026-12-20"
+compatibility_date = "2026-12-21"
 
-[assets]
-directory = "./public"
-binding = "ASSETS"
+[vars]
+# Use "*" during initial testing.
+# After deploying your frontend, replace "*" with your exact comma-separated frontend domains:
+# Example: ALLOWED_ORIGINS = "https://bharathsolar.netlify.app,https://bharathsolar.in"
+ALLOWED_ORIGINS = "*"
 
 [[d1_databases]]
 binding = "DB"
